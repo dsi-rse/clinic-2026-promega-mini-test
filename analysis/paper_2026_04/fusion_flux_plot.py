@@ -44,7 +44,11 @@ SINGLE_STYLE = {  # label -> (color, linestyle)
 
 
 def load_oof(
-    day: str, flux_json: dict, met_model: str
+    day: str,
+    flux_json: dict,
+    met_model: str,
+    morph_model: str = "lgbm",
+    morph_json: dict | None = None,
 ) -> tuple[list[dict[str, np.ndarray]], np.ndarray]:
     """Per-repeat {source: oof probs} (aligned to one organoid order) and the labels."""
     comb = json.loads((IMG_DIR / f"combined_results_kfold_series_idor_133_{day}.json").read_text())[
@@ -52,8 +56,19 @@ def load_oof(
     ]["repeat_details"]
     flux = flux_json[day]["repeat_details"]
     assert len(comb) == len(flux), f"{day}: repeat count differs"
+    if morph_model == "logreg":
+        assert morph_json is not None, "morph_json required for morph_model=logreg"
+        mrep = morph_json[day]["repeat_details"]
+        assert len(mrep) == len(comb), f"{day}: morph repeat count differs"
+    else:
+        mrep = comb
     reps = []
-    for c, f in zip(comb, flux, strict=True):
+    for c, f, m in zip(comb, flux, mrep, strict=True):
+        assert m["org_ids"] == c["org_ids"], f"{day}: morph organoid order differs"
+        assert m["fold_assignments"] == c["fold_assignments"], f"{day}: morph folds differ"
+        morph_raw = (
+            m["oof_probs"]["morph_logreg"] if morph_model == "logreg" else m["oof_probs"]["morph"]
+        )
         assert c["org_ids"] == f["org_ids"], f"{day}: organoid order differs"
         assert len(c["org_ids"]) == EXPECTED_N, (
             f"{day}: n={len(c['org_ids'])}, expected {EXPECTED_N}"
@@ -64,7 +79,7 @@ def load_oof(
         probs = {
             "conc": np.array(f["oof_probs"][f"met_conc_{met_model}"], dtype=float),
             "flux": np.array(f["oof_probs"][f"met_flux_{met_model}"], dtype=float),
-            "morph": np.array([np.nan if v is None else v for v in c["oof_probs"]["morph"]]),
+            "morph": np.array([np.nan if v is None else v for v in morph_raw]),
             "img": np.array([np.nan if v is None else v for v in c["oof_probs"]["img"]]),
         }
         reps.append(probs)
@@ -100,10 +115,15 @@ def main() -> None:
         "--flux-json", type=Path, default=Path("analysis_output/metabolites/met_flux_133.json")
     )
     parser.add_argument("--met-model", choices=["lgbm", "logreg"], default="lgbm")
+    parser.add_argument("--morph-model", choices=["lgbm", "logreg"], default="lgbm")
+    parser.add_argument(
+        "--morph-json", type=Path, default=Path("analysis_output/morphology/morph_logreg_133.json")
+    )
     parser.add_argument("--out-stem", default="fusion_flux_133")
     args = parser.parse_args()
 
     flux_json = json.loads(args.flux_json.read_text())
+    morph_json = json.loads(args.morph_json.read_text()) if args.morph_model == "logreg" else None
     days = [
         d
         for d in DAY_ORDER
@@ -114,7 +134,7 @@ def main() -> None:
 
     rows = []
     for day in days:
-        reps, y = load_oof(day, flux_json, args.met_model)
+        reps, y = load_oof(day, flux_json, args.met_model, args.morph_model, morph_json)
         singles = {
             "conc": "Metabolite (concentration)",
             "flux": "Metabolite (flux)",
@@ -182,7 +202,7 @@ def main() -> None:
         ax.legend(fontsize=8, loc="upper left", ncol=1)
     axes[0].set_ylabel("Balanced accuracy (mean ± SD over repeats)")
     fig.suptitle(
-        f"series_idor, n={EXPECTED_N}, 10x4-fold CV, identical folds ({args.met_model.upper()} metabolite model)"
+        f"series_idor, n={EXPECTED_N}, 10x4-fold CV, identical folds ({args.met_model.upper()} metabolite, {args.morph_model.upper()} morphology)"
     )
     fig.tight_layout()
     fig.savefig(FIG_DIR / f"{args.out_stem}.png", dpi=150)
